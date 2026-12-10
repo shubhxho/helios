@@ -4009,11 +4009,16 @@ dependencies = [
  "helios-core",
  "helios-ethereum",
  "helios-opstack",
+ "helios-pq",
  "ratatui",
+ "reqwest 0.12.22",
+ "serde",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber 0.3.19",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -4118,6 +4123,7 @@ dependencies = [
  "serde_yaml",
  "strum 0.26.3",
  "superstruct",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
