@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     if let Command::Pq(args) = cli.command {
-        if let Err(err) = pq::run(args) {
+        if let Err(err) = pq::run_async(args).await {
             eprintln!("error: {err:#}");
             exit(1);
         }
@@ -178,6 +178,11 @@ struct EthereumArgs {
     /// Experimental: maximum age in seconds of a signed checkpoint statement.
     #[arg(long)]
     signed_checkpoint_max_age: Option<u64>,
+    /// Experimental: use rustls for all RPC traffic with hybrid post-quantum key exchange
+    /// (X25519MLKEM768). `prefer` falls back to classical key exchange, `require` refuses
+    /// servers that don't support it. Certificates are checked against the Mozilla root store.
+    #[arg(long, env = "HELIOS_PQ_TLS")]
+    pq_tls: Option<helios_pq::tls::PqTlsPolicy>,
     /// Experimental: refuse to start unless ~/.helios/helios.toml has a valid signature in
     /// helios.toml.sig from this key (see `helios pq sign-file`). Repeat for several keys.
     #[arg(long = "config-signer")]
@@ -186,6 +191,7 @@ struct EthereumArgs {
 
 impl EthereumArgs {
     async fn make_client(&self) -> EthereumClient {
+        install_pq_tls_or_exit(self.pq_tls);
         let config_path = home_dir().unwrap().join(".helios/helios.toml");
         let toml = load_config_or_exit(&config_path, &self.config_signers);
         let mut cli_config = self.as_cli_config();
@@ -272,6 +278,10 @@ struct OpStackArgs {
         help = "Enable fallback for weak subjectivity checkpoint. Use if --ethereum-checkpoint fails."
     )]
     load_external_fallback: bool,
+    /// Experimental: use rustls for all RPC traffic with hybrid post-quantum key exchange
+    /// (X25519MLKEM768). See `helios ethereum --help`.
+    #[arg(long, env = "HELIOS_PQ_TLS")]
+    pq_tls: Option<helios_pq::tls::PqTlsPolicy>,
     /// Experimental: refuse to start unless ~/.helios/helios.toml has a valid signature in
     /// helios.toml.sig from this key (see `helios pq sign-file`). Repeat for several keys.
     #[arg(long = "config-signer")]
@@ -280,6 +290,7 @@ struct OpStackArgs {
 
 impl OpStackArgs {
     fn make_client(&self) -> OpStackClient {
+        install_pq_tls_or_exit(self.pq_tls);
         let config_path = home_dir().unwrap().join(".helios/helios.toml");
         let toml = load_config_or_exit(&config_path, &self.config_signers);
         let cli_provider = self.as_provider();
@@ -328,6 +339,15 @@ impl OpStackArgs {
 
         Serialized::from(user_dict, &self.network)
     }
+}
+
+fn install_pq_tls_or_exit(policy: Option<helios_pq::tls::PqTlsPolicy>) {
+    let Some(policy) = policy else { return };
+    if let Err(err) = pq::install_pq_tls(policy, helios_pq::tls::webpki_roots()) {
+        error!(target: "helios::runner", "{err:#}");
+        exit(1);
+    }
+    info!(target: "helios::runner", %policy, "using rustls with post-quantum key exchange");
 }
 
 /// Reads helios.toml once, checking `--config-signer` against the same bytes.

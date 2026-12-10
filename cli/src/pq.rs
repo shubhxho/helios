@@ -76,6 +76,23 @@ enum PqCommand {
         #[arg(long, default_value_t = 1)]
         threshold: usize,
     },
+    /// Check whether HTTPS endpoints negotiate a hybrid post-quantum key exchange.
+    ///
+    /// Only the TLS handshake is performed; nothing is sent over HTTP. Exits non-zero if any
+    /// endpoint fails the handshake, or with --require if any uses a classical key exchange.
+    TlsCheck {
+        /// https URLs to check, e.g. your consensus and execution RPCs.
+        #[arg(required_unless_present = "network")]
+        urls: Vec<String>,
+        /// Also check the RPC endpoints configured for this network: the consensus, execution
+        /// and fallback URLs from ~/.helios/helios.toml, or Helios' built-in default consensus
+        /// RPC if the file doesn't set one.
+        #[arg(long)]
+        network: Option<String>,
+        /// Fail unless every endpoint negotiates X25519MLKEM768.
+        #[arg(long)]
+        require: bool,
+    },
     /// Write a detached signature for a file (e.g. helios.toml) to <FILE>.sig.
     SignFile {
         #[arg(long)]
@@ -103,7 +120,7 @@ enum PqCommand {
     },
 }
 
-pub fn run(args: PqArgs) -> Result<()> {
+fn run(args: PqArgs) -> Result<()> {
     match args.command {
         PqCommand::Keygen { out, alg, force } => keygen(&out, alg, force),
         PqCommand::SignCheckpoint {
@@ -131,7 +148,101 @@ pub fn run(args: PqArgs) -> Result<()> {
             );
             Ok(())
         }
+        PqCommand::TlsCheck { .. } => unreachable!("async, handled by run_async"),
     }
+}
+
+/// Entry point for subcommands that need the async runtime.
+pub async fn run_async(args: PqArgs) -> Result<()> {
+    match args.command {
+        PqCommand::TlsCheck {
+            mut urls,
+            network,
+            require,
+        } => {
+            if let Some(network) = network {
+                let config = dirs::home_dir()
+                    .ok_or_else(|| eyre!("no home directory"))?
+                    .join(".helios/helios.toml");
+                urls.extend(configured_rpcs(&config, &network)?);
+            }
+            tls_check(&urls, require).await
+        }
+        _ => run(args),
+    }
+}
+
+/// RPC URLs configured for `network`, in the order consensus, execution, fallback.
+fn configured_rpcs(config: &Path, network: &str) -> Result<Vec<String>> {
+    use figment::{
+        providers::{Format, Toml},
+        Figment,
+    };
+    #[derive(Deserialize, Default)]
+    struct Rpcs {
+        consensus_rpc: Option<String>,
+        execution_rpc: Option<String>,
+        fallback: Option<String>,
+    }
+    let rpcs: Rpcs = Figment::new()
+        .merge(Toml::file(config).nested())
+        .select(network)
+        .extract()
+        .wrap_err_with(|| format!("reading {}", config.display()))?;
+    let default_consensus = || {
+        network
+            .parse::<helios_ethereum::config::networks::Network>()
+            .ok()
+            .and_then(|n| n.to_base_config().consensus_rpc)
+            .map(|u| u.to_string())
+    };
+    let urls: Vec<String> = [
+        rpcs.consensus_rpc.or_else(default_consensus),
+        rpcs.execution_rpc,
+        rpcs.fallback,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if urls.is_empty() {
+        return Err(eyre!("no RPC URLs configured for `{network}`"));
+    }
+    Ok(urls)
+}
+
+async fn tls_check(urls: &[String], require: bool) -> Result<()> {
+    use helios_pq::tls::{probe, webpki_roots, PqTlsPolicy};
+    let mut failed = 0;
+    for url in urls {
+        if url.starts_with("http://") {
+            // Common for a local node. There is no TLS to check, so it only fails --require.
+            println!("{url}: plain http, no TLS");
+            if require {
+                failed += 1;
+            }
+            continue;
+        }
+        // Probe offering both kinds of group, so a classical server still gets reported.
+        match probe(url, PqTlsPolicy::Prefer, webpki_roots()).await {
+            Ok(info) => {
+                println!("{url}: {info}");
+                if require && !info.post_quantum {
+                    failed += 1;
+                }
+            }
+            Err(err) => {
+                println!("{url}: handshake failed: {err}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(eyre!(
+            "{failed} of {} endpoints failed the check",
+            urls.len()
+        ));
+    }
+    Ok(())
 }
 
 fn keygen(out: &Path, alg: Algorithm, force: bool) -> Result<()> {
@@ -420,6 +531,25 @@ async fn load_signed(source: &str) -> Result<SignedCheckpoint> {
     SignedCheckpoint::from_json(&text).wrap_err_with(|| format!("parsing {source}"))
 }
 
+/// Makes every HTTP client Helios builds from now on use rustls with `policy`, trusting
+/// `roots`. Must be called before the client is built.
+pub(crate) fn install_pq_tls(
+    policy: helios_pq::tls::PqTlsPolicy,
+    roots: rustls::RootCertStore,
+) -> Result<()> {
+    use helios_pq::tls::{alloy_reqwest_client_builder, reqwest_client_builder};
+    // Fail now on a bad config rather than inside the hooks.
+    let _ = reqwest_client_builder(policy, roots.clone())?;
+    let alloy_roots = roots.clone();
+    helios_common::http::set_client_builder(move || {
+        reqwest_client_builder(policy, roots.clone()).expect("checked above")
+    })?;
+    helios_common::http::set_alloy_client_builder(move || {
+        alloy_reqwest_client_builder(policy, alloy_roots.clone()).expect("checked above")
+    })?;
+    Ok(())
+}
+
 pub(crate) fn unix_now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
@@ -657,6 +787,121 @@ mod tests {
         s.signed_checkpoint = Some(serve_once("404 Not Found", String::new()));
         let err = format!("{:#}", s.resolve("mainnet", None, NOW).await.unwrap_err());
         assert!(err.contains("404"), "{err}");
+    }
+
+    /// A local TLS server offering only `groups`, with a root store that trusts it.
+    async fn tls_server(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> (String, rustls::RootCertStore) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        // Read the request first; answering early confuses HTTP clients.
+                        let mut buf = [0u8; 4096];
+                        let _ = tls.read(&mut buf).await;
+                        let _ = tls
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        (format!("https://localhost:{port}/"), roots)
+    }
+
+    // The hooks are process-wide, so everything about them lives in this one test.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pq_tls_require_applies_to_both_http_stacks() {
+        use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+
+        let (pq_url, pq_roots) = tls_server(vec![X25519MLKEM768]).await;
+        let (classic_url, classic_roots) = tls_server(vec![X25519]).await;
+        let mut roots = pq_roots;
+        roots.roots.extend(classic_roots.roots);
+
+        install_pq_tls(helios_pq::tls::PqTlsPolicy::Require, roots).unwrap();
+        assert!(install_pq_tls(
+            helios_pq::tls::PqTlsPolicy::Prefer,
+            rustls::RootCertStore::empty()
+        )
+        .is_err());
+
+        let client = helios_common::http::client_builder().build().unwrap();
+        assert_eq!(
+            client
+                .get(&pq_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert!(client.get(&classic_url).send().await.is_err());
+
+        let alloy = helios_common::http::alloy_client_builder().build().unwrap();
+        assert_eq!(
+            alloy
+                .get(&pq_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert!(alloy.get(&classic_url).send().await.is_err());
+    }
+
+    #[test]
+    fn configured_rpcs_reads_toml_and_falls_back_to_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("helios.toml");
+        fs::write(
+            &toml,
+            "[mainnet]\nexecution_rpc = \"https://exec.example\"\n\n[sepolia]\nconsensus_rpc = \"https://cons.example\"\nfallback = \"https://fb.example\"\n",
+        )
+        .unwrap();
+
+        let mainnet = configured_rpcs(&toml, "mainnet").unwrap();
+        assert_eq!(mainnet.len(), 2);
+        assert!(
+            mainnet[0].starts_with("https://"),
+            "built-in default: {mainnet:?}"
+        );
+        assert_eq!(mainnet[1], "https://exec.example");
+
+        assert_eq!(
+            configured_rpcs(&toml, "sepolia").unwrap(),
+            ["https://cons.example", "https://fb.example"]
+        );
+        assert!(configured_rpcs(&toml, "holesky").is_err());
     }
 
     #[test]
